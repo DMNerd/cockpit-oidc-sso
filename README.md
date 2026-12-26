@@ -4,8 +4,22 @@ Log in to [Cockpit](https://cockpit-project.org/) through [Authelia](https://www
 including its 2FA, without patching either one. This is an independent project, not
 affiliated with Cockpit or Authelia.
 
-This is a prototype that handles logins and changes PAM. It works in containers, but has not
-run on a real machine yet. Try it on a spare VM first. See [What has been tested](#what-has-been-tested).
+This is a young project that handles logins and changes PAM. It runs on one real server so
+far, so try it on a spare VM first. See [What has been tested](#what-has-been-tested).
+
+## Recommended setup
+
+This combination runs on a real server:
+
+- Ubuntu 26.04 (x86-64) with Cockpit 360
+- Caddy 2.11 in a rootless Podman container on the host network
+- Authelia 4.39.28 in a container, requiring 2FA for the Cockpit client
+
+Follow the setup steps below, with the changes in [Using Caddy](#using-caddy).
+
+**Require 2FA**, as the example client does. If a user has passwordless sudo, whoever signs in
+to Authelia as that user gets root. A passkey alone counts as one factor in Authelia, so
+Authelia also asks for the password.
 
 ## How a login works
 
@@ -16,10 +30,10 @@ run on a real machine yet. Try it on a spare VM first. See [What has been tested
 
 Only `pam-check` runs as root.
 
-## Setup on the VM
+## Setup
 
-You need Python 3.9+, systemd, Cockpit, nginx, an Authelia server with OpenID Connect
-enabled, HTTPS names for both, and a Linux account for each user.
+These steps use nginx. You need Python 3.9+, systemd, Cockpit, nginx, an
+Authelia server with OpenID Connect enabled, HTTPS names for both, and a Linux account for each user.
 
 1. **Keep a root shell open** until step 7 works, and back up the PAM file:
 
@@ -27,7 +41,7 @@ enabled, HTTPS names for both, and a Linux account for each user.
    sudo cp -a /etc/pam.d/cockpit /root/cockpit.pam.bak
    ```
 
-2. Copy this folder to the VM and install the files:
+2. Copy this folder to the machine and install the files:
 
    ```bash
    sudo ./install.sh
@@ -67,6 +81,26 @@ If it fails:
 sudo journalctl -b -u cockpit-authelia -u 'cockpit*' --since -10min
 ```
 
+## Using Caddy
+
+Four steps differ from the nginx setup:
+
+- **Step 2:** name the group that Caddy runs as, for example `sudo WEB_GROUP=caddy ./install.sh`.
+- **Step 4:** before starting the helper, let it listen on a local port that systemd holds:
+
+  ```bash
+  sudo install -D -m 0644 config/caddy-socket.conf.example /etc/systemd/system/cockpit-authelia.socket.d/listen.conf
+  ```
+
+  Then run `sudo systemctl daemon-reload`.
+- **Step 5:** use `config/Caddyfile.example` instead of the nginx example. It talks to Cockpit
+  over plain HTTP on the same machine, so add `AllowUnencrypted = true` under `[WebService]`.
+- **Step 6:** restart or reload Caddy instead of nginx.
+
+If the machine cannot look up Authelia's name itself, give only the helper its own hosts file
+with `BindReadOnlyPaths=/etc/cockpit-authelia/hosts:/etc/hosts` in a drop-in for
+`cockpit-authelia.service`.
+
 ## Undo
 
 1. Remove `[OAuth]`, `[bearer]` and `ForwardedForHeader` from `cockpit.conf`.
@@ -90,10 +124,26 @@ sudo journalctl -b -u cockpit-authelia -u 'cockpit*' --since -10min
   apply, and `pam-check` itself refuses anyone in `/etc/cockpit/disallowed-users`.
 - Someone allowed to log in could send another person a link holding their own fresh
   ticket, which would log that person in to the sender's account.
-- nginx must run on the same machine, because the helper listens on a Unix socket.
+- The web server must run on the same machine, because the helper listens only locally.
+- Cockpit's `IdleTimeout` covers only password logins, so it does not end these sessions.
 - Anyone who takes over the helper can log in as any user listed in `[users]`.
 
 ## What has been tested
+
+### On a real server
+
+Tested on 26 December 2026 with the [recommended setup](#recommended-setup):
+
+| Checked | Result |
+|---|---|
+| Login with a passkey and the Authelia password, straight into Cockpit | Works |
+| Made-up ticket, or a token from elsewhere | Refused |
+| Other sites behind the same Caddy and Authelia | Still answer as before |
+| Offline tests on the server | Pass |
+
+Admin access was not tested there, and `ForwardedForHeader` was not used.
+
+### In containers
 
 Tested on 26 December 2026 with a real browser (Chromium) in Debian 13 arm64 containers:
 Cockpit 337, Authelia 4.39.28, nginx 1.26.3, systemd 257 and Python 3.13. There were no
@@ -119,8 +169,12 @@ automated tests for this part, so repeat it after larger changes.
 | Other | Client address in Cockpit's session records | The browser's real address |
 | Other | Authelia not reachable | The helper reports it instead of failing |
 
-Not tested: a real machine, other distributions, x86-64, SELinux, older Cockpit versions
-(which use a different code path in `bearer`), and other browsers.
+### Not tested
+
+Other distributions, SELinux, and older Cockpit versions, which use a different code path in
+`bearer`.
+
+### Offline tests
 
 The offline tests use a fake Authelia and a fake Cockpit:
 

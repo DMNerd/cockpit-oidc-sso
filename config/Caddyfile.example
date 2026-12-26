@@ -1,0 +1,17 @@
+# For Caddy on the host, or in a container that uses the host network.
+# Needs config/caddy-socket.conf.example, so that the helper listens on port 9191.
+https://cockpit.example.com {
+	# Optional: also ask Authelia before anything reaches Cockpit. Cockpit uses the
+	# Authorization header itself, so it is hidden from Authelia.
+	forward_auth 127.0.0.1:9091 {
+		uri /api/authz/forward-auth
+		header_up -Authorization
+	}
+
+	handle /authelia-sso/* {
+		reverse_proxy 127.0.0.1:9191
+	}
+	handle {
+		reverse_proxy 127.0.0.1:9090
+	}
+}

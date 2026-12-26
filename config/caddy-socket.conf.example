@@ -1,0 +1,6 @@
+# Copy to /etc/systemd/system/cockpit-authelia.socket.d/listen.conf
+# For a web server that cannot open the Unix socket, such as one in a container.
+# systemd holds the port, so other local users cannot claim it while the helper is stopped.
+[Socket]
+ListenStream=
+ListenStream=127.0.0.1:9191
