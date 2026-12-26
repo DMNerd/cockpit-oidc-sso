@@ -43,6 +43,7 @@ class FakeProvider:
     def __init__(self):
         self.codes, self.claims, self.sub, self.name = {}, {}, "sub-1", "Alice"
         self.issuer, self.info, self.token_calls, self.info_calls = ISSUER, {}, [], 0
+        self.userinfo = {"userinfo_endpoint": ISSUER + "/userinfo"}
 
     def approve(self, location):
         query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(location).query))
@@ -53,7 +54,7 @@ class FakeProvider:
     def fetch(self, url, data=None, headers=None):
         if url.endswith("/.well-known/openid-configuration"):
             return {"issuer": self.issuer, "authorization_endpoint": ISSUER + "/authorize",
-                    "token_endpoint": ISSUER + "/token", "userinfo_endpoint": ISSUER + "/userinfo"}
+                    "token_endpoint": ISSUER + "/token", **self.userinfo}
         if url.endswith("/token"):
             form = dict(urllib.parse.parse_qsl(data.decode()))
             self.token_calls.append((form, headers))
@@ -322,6 +323,41 @@ class ProviderTests(Base):
             with self.subTest(verified):
                 self.idp.info = {"email": "a@example.test", "email_verified": verified}
                 self.assertEqual(self.login(), expected)
+
+    def test_email_flag_only_in_userinfo(self):
+        self.use(users=f"a@example.test = {ME}", username_claim="email")
+        self.idp.claims = {"email": "a@example.test"}
+        for info, expected in (({"email": "a@example.test", "email_verified": True}, True),
+                               ({"email": "b@example.test", "email_verified": True}, False),
+                               ({"email": "a@example.test"}, False)):
+            with self.subTest(info):
+                self.idp.info = info
+                self.assertEqual(self.login(), expected)
+        self.idp.info = {"email": "a@example.test", "email_verified": True}
+        self.idp.claims["email_verified"] = False  # a clear "no" is not looked up again
+        self.assertFalse(self.login())
+
+    def test_userinfo_endpoint_is_optional(self):
+        for userinfo in ({}, {"userinfo_endpoint": "http://auth.test/userinfo"}):
+            with self.subTest(userinfo):
+                self.idp.userinfo = userinfo
+                self.use(users=f"sub-1 = {ME}", username_claim="sub")
+                self.assertTrue(self.login())
+                self.use()  # needs userinfo for the username
+                self.assertFalse(self.login())
+                self.assertEqual(self.idp.info_calls, 0)
+
+    def test_older_colon_style_config(self):
+        with open(self.config_path, "w") as out:
+            out.write(f"[authelia]\nissuer: {ISSUER}\nclient_id : cockpit\nclient_secret: a=b:c\n"
+                      f"# note: x\n[cockpit]\norigin = {ORIGIN}\n[helper]\n"
+                      f"socket: {self.dir}/redeem.sock\n[users]\nAlice: {ME}\nx|a:b = {ME}\n")
+        config = helper_mod.Config(self.config_path)
+        self.assertEqual((config.issuer, config.client_id, config.client_secret),
+                         (ISSUER, "cockpit", "a=b:c"))
+        for module in (helper_mod, pam_check):
+            self.assertEqual(dict(module.read_ini(self.config_path)["users"]), {"Alice": ME, "x|a:b": ME})
+        self.assertTrue(self.pam(self.ticket()))
 
     def test_client_secret_post(self):
         self.use(client_auth="client_secret_post")

@@ -19,6 +19,26 @@ DISALLOWED = "/etc/cockpit/disallowed-users"
 TICKET = re.compile(r"cas1\.[A-Za-z0-9_-]{1,64}\.[A-Za-z0-9_-]{43}")
 
 
+# The same function is in helper. Both must read the file in the same way.
+def read_ini(path):
+    """Read "key = value" lines. "key: value" works too, as in older versions, but in
+    [users] a colon belongs to the name if the line also has an equals sign.
+    """
+    lines, section = [], ""
+    with open(path) as handle:
+        for line in handle:
+            text = line.strip()
+            if text.startswith("["):
+                section = text.partition("]")[0]
+            elif not text.startswith(("#", ";")) and (section != "[users" or "=" not in text):
+                line = re.sub(r"^([^=:]+):", r"\1=", line)
+            lines.append(line)
+    ini = configparser.ConfigParser(interpolation=None, delimiters=("=",))
+    ini.optionxform = str  # provider usernames are map keys: keep their case
+    ini.read_file(lines, path)
+    return ini
+
+
 def disallowed(user, path):
     # Cockpit checks this list in PAM too, but on openSUSE only in "auth" rules,
     # which an accepted ticket skips. A missing file blocks nobody, as in Cockpit.
@@ -58,10 +78,7 @@ def check(environ, secret, config_path=CONFIG):
     ticket = parse_ticket(secret)
     if ticket is None:
         return False
-    ini = configparser.ConfigParser(interpolation=None, delimiters=("=",))
-    ini.optionxform = str
-    with open(config_path) as handle:
-        ini.read_file(handle)
+    ini = read_ini(config_path)
     user = environ.get("PAM_USER", "")
     path = ini.get("helper", "socket", fallback="/run/cockpit-authelia/redeem.sock")
     return allowed(user, dict(ini["users"])) and redeem(path, user, ticket)

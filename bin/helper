@@ -54,10 +54,21 @@ def find_cookie(header, name):
 
 
 def read_ini(path):
+    """Read "key = value" lines. "key: value" works too, as in older versions, but in
+    [users] a colon belongs to the name if the line also has an equals sign.
+    """
+    lines, section = [], ""
+    with open(path) as handle:
+        for line in handle:
+            text = line.strip()
+            if text.startswith("["):
+                section = text.partition("]")[0]
+            elif not text.startswith(("#", ";")) and (section != "[users" or "=" not in text):
+                line = re.sub(r"^([^=:]+):", r"\1=", line)
+            lines.append(line)
     ini = configparser.ConfigParser(interpolation=None, delimiters=("=",))
     ini.optionxform = str  # provider usernames are map keys: keep their case
-    with open(path) as handle:
-        ini.read_file(handle)
+    ini.read_file(lines, path)
     return ini
 
 
@@ -169,7 +180,7 @@ class Provider:
             if data.get("issuer") not in (self.config.issuer, self.config.issuer + "/"):
                 log.error("issuer is %r, expected %r", data.get("issuer"), self.config.issuer)
                 raise LoginError("Sign-in provider mismatch")
-            for key in ("authorization_endpoint", "token_endpoint", "userinfo_endpoint"):
+            for key in ("authorization_endpoint", "token_endpoint"):
                 if not str(data.get(key, "")).startswith("https://"):
                     raise LoginError("Sign-in provider endpoint is not HTTPS")
             self.metadata = data
@@ -206,8 +217,13 @@ class Provider:
                             urllib.parse.urlencode(form).encode(), headers)
         claims = self.check_id_token(tokens.get("id_token"), nonce)
         wanted = self.config.username_claim
-        if wanted not in claims:
-            info = self.fetch(self.discover()["userinfo_endpoint"], headers={
+        if wanted not in claims or (wanted == "email" and "email_verified" not in claims):
+            # Optional in discovery, so only needed when the ID token lacks something.
+            endpoint = str(self.discover().get("userinfo_endpoint", ""))
+            if not endpoint.startswith("https://"):
+                log.error("the ID token lacks %s and there is no https:// userinfo endpoint", wanted)
+                raise LoginError("The sign-in provider did not send enough information")
+            info = self.fetch(endpoint, headers={
                 "Authorization": f"Bearer {tokens.get('access_token')}"})
             if info.get("sub") != claims["sub"]:
                 raise LoginError("The sign-in provider returned mismatched identities")
