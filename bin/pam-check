@@ -58,7 +58,7 @@ def check(environ, secret, config_path=CONFIG):
     ticket = parse_ticket(secret)
     if ticket is None:
         return False
-    ini = configparser.ConfigParser(interpolation=None)
+    ini = configparser.ConfigParser(interpolation=None, delimiters=("=",))
     ini.optionxform = str
     with open(config_path) as handle:
         ini.read_file(handle)

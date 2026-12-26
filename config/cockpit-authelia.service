@@ -1,5 +1,5 @@
 [Unit]
-Description=Authelia single sign-on helper for Cockpit
+Description=Single sign-on helper for Cockpit
 Requires=cockpit-authelia.socket
 Wants=network-online.target
 After=network-online.target cockpit-authelia.socket

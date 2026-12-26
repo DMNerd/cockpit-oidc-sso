@@ -37,11 +37,12 @@ ME = pwd.getpwuid(os.getuid()).pw_name
 ISSUER, ORIGIN = "https://auth.test", "https://cockpit.test"
 
 
-class FakeAuthelia:
-    """Replaces Authelia.fetch and enforces what a real provider would."""
+class FakeProvider:
+    """Replaces Provider.fetch and enforces what a real provider would."""
 
     def __init__(self):
         self.codes, self.claims, self.sub, self.name = {}, {}, "sub-1", "Alice"
+        self.issuer, self.info, self.token_calls, self.info_calls = ISSUER, {}, [], 0
 
     def approve(self, location):
         query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(location).query))
@@ -51,22 +52,24 @@ class FakeAuthelia:
 
     def fetch(self, url, data=None, headers=None):
         if url.endswith("/.well-known/openid-configuration"):
-            return {"issuer": ISSUER, "authorization_endpoint": ISSUER + "/authorize",
+            return {"issuer": self.issuer, "authorization_endpoint": ISSUER + "/authorize",
                     "token_endpoint": ISSUER + "/token", "userinfo_endpoint": ISSUER + "/userinfo"}
         if url.endswith("/token"):
             form = dict(urllib.parse.parse_qsl(data.decode()))
+            self.token_calls.append((form, headers))
             query = self.codes.pop(form["code"], None)
             if query is None:
                 raise helper_mod.LoginError("invalid_grant")
             digest = hashlib.sha256(form["code_verifier"].encode()).digest()
             assert query["code_challenge"] == helper_mod.b64(digest)
             assert query["redirect_uri"] == form["redirect_uri"]
-            claims = {"iss": ISSUER, "aud": ["cockpit"], "exp": time.time() + 60,
+            claims = {"iss": self.issuer, "aud": ["cockpit"], "exp": time.time() + 60,
                       "nonce": query["nonce"], "sub": "sub-1", **self.claims}
             return {"access_token": "at",
                     "id_token": f"e30.{helper_mod.b64(json.dumps(claims).encode())}.sig"}
         assert headers["Authorization"] == "Bearer at"
-        return {"sub": self.sub, "preferred_username": self.name}
+        self.info_calls += 1
+        return {"sub": self.sub, "preferred_username": self.name, **self.info}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -86,8 +89,8 @@ class Base(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.write_config(f"Alice = {ME}")
         self.helper = helper_mod.Helper(helper_mod.Config(self.config_path))
-        self.idp = FakeAuthelia()
-        self.helper.authelia.fetch = self.idp.fetch
+        self.idp = FakeProvider()
+        self.helper.provider.fetch = self.idp.fetch
         listener = socket.create_server(("127.0.0.1", 0))
         self.port = listener.getsockname()[1]
         self.serve(helper_mod.make_http_server(self.helper, listener))
@@ -95,9 +98,18 @@ class Base(unittest.TestCase):
         self.base = f"http://127.0.0.1:{self.port}/authelia-sso"
         helper_mod.log.disabled = True
 
-    def write_config(self, users, issuer=ISSUER):
+    def use(self, users=None, section="provider", **options):
+        """Restart the login logic with other provider settings."""
+        self.write_config(users or f"Alice = {ME}", section=section, **options)
+        config = helper_mod.Config(self.config_path)
+        self.helper.config = config
+        self.helper.provider = helper_mod.Provider(config)
+        self.helper.provider.fetch = self.idp.fetch
+
+    def write_config(self, users, issuer=ISSUER, section="authelia", **options):
+        extra = "".join(f"{key}={value}\n" for key, value in options.items())
         with open(self.config_path, "w") as out:
-            out.write(f"[authelia]\nissuer={issuer}\nclient_id=cockpit\nclient_secret=50%s\n"
+            out.write(f"[{section}]\nissuer={issuer}\nclient_id=cockpit\nclient_secret=50%s\n{extra}"
                       f"[cockpit]\norigin={ORIGIN}\n[helper]\n"
                       f"socket={self.dir}/redeem.sock\n[users]\n{users}\n")
 
@@ -184,7 +196,7 @@ class LoginTests(Base):
         return headers["Location"]
 
     def test_broken_http_reply_is_a_login_error(self):
-        authelia = helper_mod.Authelia(self.helper.config)
+        authelia = helper_mod.Provider(self.helper.config)
         for error in (http.client.IncompleteRead(b""), http.client.BadStatusLine("x"),
                       ConnectionResetError()):
             with self.subTest(error), mock.patch.object(authelia.opener, "open", side_effect=error):
@@ -271,6 +283,63 @@ class LoginTests(Base):
             self.write_config(users, issuer)
             with self.assertRaises(ValueError):
                 helper_mod.Config(self.config_path)
+
+
+class ProviderTests(Base):
+    """Differences between OpenID Connect providers."""
+
+    def login(self):
+        self.begin()
+        return "access_token" in self.callback()
+
+    def test_issuer_with_trailing_slash(self):  # Authentik, Auth0
+        self.idp.issuer = ISSUER + "/"
+        for configured in (ISSUER, ISSUER + "/"):
+            with self.subTest(configured):
+                self.use(issuer=configured)
+                self.assertTrue(self.login())
+        self.idp.claims = {"iss": ISSUER}  # the token must use the provider's own form
+        self.assertFalse(self.login())
+
+    def test_other_issuer_is_refused(self):
+        self.idp.issuer = ISSUER + ".evil"
+        self.use()
+        self.assertIn("error_description", self.get("/start")["Location"])
+
+    def test_match_users_by_sub(self):  # Google, Entra
+        self.use(users=f"sub-1 = {ME}", username_claim="sub")
+        self.assertTrue(self.login())
+        self.assertEqual(self.idp.info_calls, 0)
+        self.use(users=f"google|a:b = {ME}", username_claim="sub")
+        self.assertFalse(self.login())
+        self.idp.claims = {"sub": "google|a:b"}
+        self.assertTrue(self.login())
+
+    def test_email_must_be_verified(self):
+        self.use(users=f"a@example.test = {ME}", username_claim="email")
+        self.assertIn("scope=openid+profile+email", self.begin()["Location"])
+        for verified, expected in ((True, True), (False, False), ("true", False), (None, False)):
+            with self.subTest(verified):
+                self.idp.info = {"email": "a@example.test", "email_verified": verified}
+                self.assertEqual(self.login(), expected)
+
+    def test_client_secret_post(self):
+        self.use(client_auth="client_secret_post")
+        self.assertTrue(self.login())
+        form, headers = self.idp.token_calls[-1]
+        self.assertEqual((form["client_id"], form["client_secret"]), ("cockpit", "50%s"))
+        self.assertNotIn("Authorization", headers)
+
+    def test_several_audiences_need_azp(self):  # Zitadel
+        for claims, expected in (({"azp": "cockpit"}, True), ({"azp": "other"}, False), ({}, False)):
+            with self.subTest(claims):
+                self.idp.claims = {"aud": ["project", "cockpit"], **claims}
+                self.assertEqual(self.login(), expected)
+
+    def test_bad_settings_are_refused(self):
+        for options in ({"client_auth": "none"}, {"scopes": "profile"}):
+            with self.subTest(options), self.assertRaises(ValueError):
+                self.use(**options)
 
 
 class PamTests(Base):

@@ -1,15 +1,23 @@
-[authelia]
+[provider]
+# Authelia:  https://auth.example.com
+# Authentik: https://authentik.example.com/application/o/cockpit/
 issuer = https://auth.example.com
 client_id = cockpit
-# The plain-text secret. Authelia's own configuration gets the hash of it.
+# The plain-text secret. Authelia's own configuration gets the hash of it;
+# Authentik shows it on the provider's page.
 client_secret = CHANGE_ME
 # Only for a private certificate authority:
 # ca_file = /etc/ssl/certs/my-ca.pem
+# How to recognise users. The default is preferred_username. Use sub if your provider
+# does not send that, or lets people change their own username.
+# username_claim = sub
+# Only if the provider does not accept client_secret_basic:
+# client_auth = client_secret_post
 
 [cockpit]
 # The address people type in the browser. No path.
 origin = https://cockpit.example.com
 
 [users]
-# Authelia username = Linux username. Anyone not listed is refused.
+# Provider username (or other username_claim value) = Linux username. Anyone not listed is refused.
 alice = alice

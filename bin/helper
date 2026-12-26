@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Sign users in through Authelia and issue single-use Cockpit login tickets.
+"""Sign users in through an OpenID Connect provider and issue single-use Cockpit login tickets.
 
 Browser side:  GET <prefix>/start, GET <prefix>/callback  (HTTP on a socket from systemd)
 PAM side:      "<linux user> <ticket>\n" -> "ok\n" / "no\n"  (Unix socket)
@@ -54,8 +54,8 @@ def find_cookie(header, name):
 
 
 def read_ini(path):
-    ini = configparser.ConfigParser(interpolation=None)
-    ini.optionxform = str  # Authelia usernames are map keys: keep their case
+    ini = configparser.ConfigParser(interpolation=None, delimiters=("=",))
+    ini.optionxform = str  # provider usernames are map keys: keep their case
     with open(path) as handle:
         ini.read_file(handle)
     return ini
@@ -75,10 +75,15 @@ class Config:
     def __init__(self, path):
         self.path = path
         ini = read_ini(path)
-        self.issuer = ini["authelia"]["issuer"].rstrip("/")
-        self.client_id = ini["authelia"]["client_id"]
-        self.client_secret = ini["authelia"]["client_secret"]
-        self.ca_file = ini["authelia"].get("ca_file") or None
+        # [authelia] is the older name of this section.
+        provider = ini["provider"] if ini.has_section("provider") else ini["authelia"]
+        self.issuer = provider["issuer"].rstrip("/")
+        self.client_id = provider["client_id"]
+        self.client_secret = provider["client_secret"]
+        self.client_auth = provider.get("client_auth", "client_secret_basic")
+        self.username_claim = provider.get("username_claim", "preferred_username")
+        self.scopes = provider.get("scopes", "openid profile").split()
+        self.ca_file = provider.get("ca_file") or None
         self.origin = ini["cockpit"]["origin"].rstrip("/")
         helper = ini["helper"] if ini.has_section("helper") else {}
         self.prefix = "/" + helper.get("prefix", "/authelia-sso").strip("/")
@@ -89,6 +94,12 @@ class Config:
         for name, url in (("issuer", self.issuer), ("origin", self.origin)):
             if urllib.parse.urlsplit(url).scheme != "https":
                 raise ValueError(f"{name} must be an https:// URL")
+        if self.client_auth not in ("client_secret_basic", "client_secret_post"):
+            raise ValueError("client_auth must be client_secret_basic or client_secret_post")
+        if "openid" not in self.scopes:
+            raise ValueError("scopes must include openid")
+        if self.username_claim == "email" and "email" not in self.scopes:
+            self.scopes.append("email")
         if urllib.parse.urlsplit(self.origin).path:
             raise ValueError("origin must not contain a path")
 
@@ -128,7 +139,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-class Authelia:
+class Provider:
     def __init__(self, config):
         self.config = config
         self.redirect_uri = config.origin + config.prefix + "/callback"
@@ -145,29 +156,32 @@ class Authelia:
                 result = json.loads(response.read(MAX_BODY))
         except (OSError, ValueError, http.client.HTTPException) as error:
             log.error("request to %s failed: %s", url, error)
-            raise LoginError("Could not reach Authelia") from error
+            raise LoginError("Could not reach the sign-in provider") from error
         if not isinstance(result, dict):
-            raise LoginError("Unexpected reply from Authelia")
+            raise LoginError("Unexpected reply from the sign-in provider")
         return result
 
     def discover(self):
         if self.metadata is None:
             data = self.fetch(self.config.issuer + "/.well-known/openid-configuration")
-            if data.get("issuer") != self.config.issuer:
+            # Some providers, such as Authentik, end their issuer with a slash. Either
+            # form may be configured; tokens must then match the provider's own form.
+            if data.get("issuer") not in (self.config.issuer, self.config.issuer + "/"):
                 log.error("issuer is %r, expected %r", data.get("issuer"), self.config.issuer)
-                raise LoginError("Authelia issuer mismatch")
+                raise LoginError("Sign-in provider mismatch")
             for key in ("authorization_endpoint", "token_endpoint", "userinfo_endpoint"):
                 if not str(data.get(key, "")).startswith("https://"):
-                    raise LoginError("Authelia endpoint is not HTTPS")
+                    raise LoginError("Sign-in provider endpoint is not HTTPS")
             self.metadata = data
         return self.metadata
 
     def authorize_url(self, state, nonce, verifier):
-        return self.discover()["authorization_endpoint"] + "?" + urllib.parse.urlencode({
+        endpoint = self.discover()["authorization_endpoint"]
+        return endpoint + ("&" if "?" in endpoint else "?") + urllib.parse.urlencode({
             "response_type": "code",
             "client_id": self.config.client_id,
             "redirect_uri": self.redirect_uri,
-            "scope": "openid profile",
+            "scope": " ".join(self.config.scopes),
             "state": state,
             "nonce": nonce,
             "code_challenge": b64(hashlib.sha256(verifier.encode()).digest()),
@@ -175,23 +189,32 @@ class Authelia:
         })
 
     def username(self, code, nonce, verifier):
-        quote = urllib.parse.quote_plus
-        basic = f"{quote(self.config.client_id)}:{quote(self.config.client_secret)}"
-        tokens = self.fetch(
-            self.discover()["token_endpoint"],
-            urllib.parse.urlencode({
-                "grant_type": "authorization_code",
-                "code": code,
-                "redirect_uri": self.redirect_uri,
-                "code_verifier": verifier,
-            }).encode(),
-            {"Authorization": "Basic " + base64.b64encode(basic.encode()).decode()})
-        subject = self.check_id_token(tokens.get("id_token"), nonce)
-        info = self.fetch(self.discover()["userinfo_endpoint"], headers={
-            "Authorization": f"Bearer {tokens.get('access_token')}"})
-        if info.get("sub") != subject:
-            raise LoginError("Authelia returned mismatched identities")
-        return info.get("preferred_username")
+        form = {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": self.redirect_uri,
+            "code_verifier": verifier,
+        }
+        headers = {}
+        if self.config.client_auth == "client_secret_post":
+            form.update(client_id=self.config.client_id, client_secret=self.config.client_secret)
+        else:
+            quote = urllib.parse.quote_plus
+            basic = f"{quote(self.config.client_id)}:{quote(self.config.client_secret)}"
+            headers["Authorization"] = "Basic " + base64.b64encode(basic.encode()).decode()
+        tokens = self.fetch(self.discover()["token_endpoint"],
+                            urllib.parse.urlencode(form).encode(), headers)
+        claims = self.check_id_token(tokens.get("id_token"), nonce)
+        wanted = self.config.username_claim
+        if wanted not in claims:
+            info = self.fetch(self.discover()["userinfo_endpoint"], headers={
+                "Authorization": f"Bearer {tokens.get('access_token')}"})
+            if info.get("sub") != claims["sub"]:
+                raise LoginError("The sign-in provider returned mismatched identities")
+            claims = info
+        if wanted == "email" and claims.get("email_verified") is not True:
+            raise LoginError("The sign-in provider has not verified this email address")
+        return claims.get(wanted)
 
     def check_id_token(self, token, nonce):
         # The token comes straight from the token endpoint over verified TLS, so
@@ -200,23 +223,25 @@ class Authelia:
             claims = json.loads(unb64(token.split(".")[1]))
             audience = claims["aud"]
             audience = [audience] if isinstance(audience, str) else audience
-            valid = (claims["iss"] == self.config.issuer
-                     and audience == [self.config.client_id]
-                     and claims.get("azp", self.config.client_id) == self.config.client_id
+            client = self.config.client_id
+            # A token for several audiences must name this client as the one it was issued to.
+            valid = (claims["iss"] == self.discover()["issuer"]
+                     and client in audience
+                     and claims.get("azp", client if len(audience) == 1 else None) == client
                      and claims["exp"] > time.time() - CLOCK_SKEW
                      and hmac.compare_digest(claims["nonce"].encode(), nonce.encode())
                      and isinstance(claims["sub"], str) and claims["sub"])
         except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
-            raise LoginError("Invalid ID token from Authelia") from error
+            raise LoginError("Invalid ID token from the sign-in provider") from error
         if not valid:
-            raise LoginError("Invalid ID token from Authelia")
-        return claims["sub"]
+            raise LoginError("Invalid ID token from the sign-in provider")
+        return claims
 
 
 class Helper:
     def __init__(self, config):
         self.config = config
-        self.authelia = Authelia(config)
+        self.provider = Provider(config)
         self.tickets = Tickets(config.ticket_seconds)
         self.key = secrets.token_bytes(32)
 
@@ -225,7 +250,7 @@ class Helper:
 
     def start(self):
         state, nonce, verifier = (secrets.token_urlsafe(32) for _ in range(3))
-        url = self.authelia.authorize_url(state, nonce, verifier)
+        url = self.provider.authorize_url(state, nonce, verifier)
         payload = b64(json.dumps([state, nonce, verifier, time.time() + LOGIN_SECONDS]).encode())
         return url, self.cookie_name(state), f"{payload}.{self.sign(payload)}"
 
@@ -244,16 +269,17 @@ class Helper:
         if not hmac.compare_digest(wanted.encode(), state.encode()) or expires < time.time():
             raise LoginError("Login expired or was started in another browser")
         if "error" in query:
-            log.warning("Authelia refused the login: %r", query["error"][:100])
-            raise LoginError("Authelia refused the login")
-        if query.get("iss", self.config.issuer) != self.config.issuer or not query.get("code"):
-            raise LoginError("Invalid reply from Authelia")
-        name = self.authelia.username(query["code"], nonce, verifier)
+            log.warning("the provider refused the login: %r", query["error"][:100])
+            raise LoginError("The sign-in provider refused the login")
+        issuer = self.provider.discover()["issuer"]
+        if query.get("iss", issuer) != issuer or not query.get("code"):
+            raise LoginError("Invalid reply from the sign-in provider")
+        name = self.provider.username(query["code"], nonce, verifier)
         local = self.config.local_user(name) if isinstance(name, str) else None
         if local is None:
-            log.warning("Authelia user %r is not in [users]", name)
+            log.warning("provider user %r is not in [users]", name)
             raise LoginError("This account is not allowed to use Cockpit")
-        log.info("issued ticket: Authelia user %r, Linux user %r", name, local)
+        log.info("issued ticket: provider user %r, Linux user %r", name, local)
         return self.tickets.issue(local)
 
 
