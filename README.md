@@ -210,8 +210,10 @@ On 26 December 2026, with the setup recommended above:
 | Other sites behind the same Caddy and Authelia | Still answer as before |
 | Offline tests on the server | Pass |
 
-The server runs the version from before Authentik support. I haven't tested admin access on it,
-and it doesn't use `ForwardedForHeader`.
+I ran these checks with the version from before Authentik support. The server has since been
+updated to the current version, and signing in, refusing made-up tickets, the other sites and the
+offline tests were fine there too. I haven't tested admin access on it, and it doesn't use
+`ForwardedForHeader`.
 
 ### Authentik in containers
 
