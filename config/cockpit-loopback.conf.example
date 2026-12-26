@@ -1,0 +1,5 @@
+# Copy to /etc/systemd/system/cockpit.socket.d/loopback.conf
+# Cockpit trusts the address header from the proxy, so nobody else may reach it.
+[Socket]
+ListenStream=
+ListenStream=127.0.0.1:9090

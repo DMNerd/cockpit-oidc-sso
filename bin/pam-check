@@ -1,0 +1,80 @@
+#!/usr/bin/python3 -I
+"""pam_exec check: exit 0 only if the "password" is a valid SSO ticket.
+
+With --is-ticket, only check that it looks like a ticket, without redeeming it.
+PAM uses that to keep refused tickets away from the password rules.
+
+This is the only part that runs as root. Ordinary passwords are recognised by
+their format and never leave this process.
+"""
+import configparser
+import os
+import pwd
+import re
+import socket
+import sys
+
+CONFIG = "/etc/cockpit-authelia/config.ini"
+DISALLOWED = "/etc/cockpit/disallowed-users"
+TICKET = re.compile(r"cas1\.[A-Za-z0-9_-]{1,64}\.[A-Za-z0-9_-]{43}")
+
+
+def disallowed(user, path):
+    # Cockpit checks this list in PAM too, but on openSUSE only in "auth" rules,
+    # which an accepted ticket skips. A missing file blocks nobody, as in Cockpit.
+    try:
+        with open(path, "rb") as handle:
+            return user.encode() in (line.strip() for line in handle)
+    except FileNotFoundError:
+        return False
+
+
+def allowed(user, users):
+    if user not in users.values() or disallowed(user, DISALLOWED):
+        return False
+    try:
+        return pwd.getpwnam(user).pw_uid != 0
+    except KeyError:
+        return False
+
+
+def redeem(path, user, ticket):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(5)
+        sock.connect(path)
+        sock.sendall(f"{user} {ticket}\n".encode())
+        with sock.makefile("rb") as reply:
+            return reply.readline(16) == b"ok\n"
+
+
+def parse_ticket(secret):
+    text = secret.rstrip(b"\0").decode("ascii", "replace")
+    return text if TICKET.fullmatch(text) else None
+
+
+def check(environ, secret, config_path=CONFIG):
+    if environ.get("PAM_TYPE") != "auth" or environ.get("PAM_SERVICE") != "cockpit":
+        return False
+    ticket = parse_ticket(secret)
+    if ticket is None:
+        return False
+    ini = configparser.ConfigParser(interpolation=None)
+    ini.optionxform = str
+    with open(config_path) as handle:
+        ini.read_file(handle)
+    user = environ.get("PAM_USER", "")
+    path = ini.get("helper", "socket", fallback="/run/cockpit-authelia/redeem.sock")
+    return allowed(user, dict(ini["users"])) and redeem(path, user, ticket)
+
+
+if __name__ == "__main__":
+    try:
+        given = sys.stdin.buffer.read(1024)
+        if sys.argv[1:] == ["--is-ticket"]:
+            accepted = parse_ticket(given) is not None
+        else:
+            accepted = check(os.environ, given)
+    except Exception as error:  # any failure must mean "not accepted"
+        print(f"cockpit-authelia: {type(error).__name__}", file=sys.stderr)
+        accepted = False
+    sys.exit(0 if accepted else 1)

@@ -1,0 +1,368 @@
+#!/usr/bin/python3 -I
+"""Sign users in through Authelia and issue single-use Cockpit login tickets.
+
+Browser side:  GET <prefix>/start, GET <prefix>/callback  (HTTP on a socket from systemd)
+PAM side:      "<linux user> <ticket>\n" -> "ok\n" / "no\n"  (Unix socket)
+"""
+import base64
+import configparser
+import hashlib
+import hmac
+import http.client
+import json
+import logging
+import os
+import re
+import secrets
+import socket
+import socketserver
+import ssl
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+LINUX_USER = re.compile(r"[a-z_][a-z0-9_.-]{0,31}")
+LOGIN_SECONDS = 600
+CLOCK_SKEW = 60
+MAX_BODY = 1024 * 1024
+log = logging.getLogger("cockpit-authelia")
+
+
+class LoginError(Exception):
+    """A failed login. The message is shown to the user, so keep it generic."""
+
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def unb64(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def find_cookie(header, name):
+    """Find one cookie. http.cookies gives up on odd cookies set by other sites."""
+    for part in header.split(";"):
+        key, _, value = part.strip().partition("=")
+        if key == name:
+            return value
+    return ""
+
+
+def read_ini(path):
+    ini = configparser.ConfigParser(interpolation=None)
+    ini.optionxform = str  # Authelia usernames are map keys: keep their case
+    with open(path) as handle:
+        ini.read_file(handle)
+    return ini
+
+
+def read_users(ini):
+    users = dict(ini["users"])
+    if not users:
+        raise ValueError("[users] is empty, so nobody could log in")
+    for local in users.values():
+        if not LINUX_USER.fullmatch(local) or local == "root":
+            raise ValueError(f"[users] maps to a disallowed Linux user: {local!r}")
+    return users
+
+
+class Config:
+    def __init__(self, path):
+        self.path = path
+        ini = read_ini(path)
+        self.issuer = ini["authelia"]["issuer"].rstrip("/")
+        self.client_id = ini["authelia"]["client_id"]
+        self.client_secret = ini["authelia"]["client_secret"]
+        self.ca_file = ini["authelia"].get("ca_file") or None
+        self.origin = ini["cockpit"]["origin"].rstrip("/")
+        helper = ini["helper"] if ini.has_section("helper") else {}
+        self.prefix = "/" + helper.get("prefix", "/authelia-sso").strip("/")
+        self.socket = helper.get("socket", "/run/cockpit-authelia/redeem.sock")
+        self.ticket_seconds = int(helper.get("ticket_seconds", "30"))
+        read_users(ini)  # fail at startup rather than at the first login
+
+        for name, url in (("issuer", self.issuer), ("origin", self.origin)):
+            if urllib.parse.urlsplit(url).scheme != "https":
+                raise ValueError(f"{name} must be an https:// URL")
+        if urllib.parse.urlsplit(self.origin).path:
+            raise ValueError("origin must not contain a path")
+
+    def local_user(self, name):
+        """Read [users] afresh, so that removing someone works at once."""
+        try:
+            return read_users(read_ini(self.path)).get(name)
+        except (OSError, KeyError, ValueError, configparser.Error) as error:
+            log.error("cannot read [users] from %s: %s", self.path, error)
+            raise LoginError("Single sign-on is configured incorrectly") from error
+
+
+class Tickets:
+    """In-memory tickets. Only their hashes are kept, and each works once."""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+        self.lock = threading.Lock()
+        self.items = {}
+
+    def issue(self, user):
+        ticket = f"cas1.{b64(user.encode())}.{secrets.token_urlsafe(32)}"
+        now = time.monotonic()
+        with self.lock:
+            self.items = {k: v for k, v in self.items.items() if v[1] > now}
+            self.items[hashlib.sha256(ticket.encode()).digest()] = (user, now + self.seconds)
+        return ticket
+
+    def redeem(self, user, ticket):
+        with self.lock:
+            entry = self.items.pop(hashlib.sha256(ticket.encode()).digest(), None)
+        return entry is not None and entry[0] == user and entry[1] > time.monotonic()
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class Authelia:
+    def __init__(self, config):
+        self.config = config
+        self.redirect_uri = config.origin + config.prefix + "/callback"
+        context = ssl.create_default_context(cafile=config.ca_file)
+        self.opener = urllib.request.build_opener(
+            NoRedirect, urllib.request.HTTPSHandler(context=context))
+        self.metadata = None
+
+    def fetch(self, url, data=None, headers=None):
+        request = urllib.request.Request(url, data=data, headers={
+            "Accept": "application/json", **(headers or {})})
+        try:
+            with self.opener.open(request, timeout=10) as response:
+                result = json.loads(response.read(MAX_BODY))
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            log.error("request to %s failed: %s", url, error)
+            raise LoginError("Could not reach Authelia") from error
+        if not isinstance(result, dict):
+            raise LoginError("Unexpected reply from Authelia")
+        return result
+
+    def discover(self):
+        if self.metadata is None:
+            data = self.fetch(self.config.issuer + "/.well-known/openid-configuration")
+            if data.get("issuer") != self.config.issuer:
+                log.error("issuer is %r, expected %r", data.get("issuer"), self.config.issuer)
+                raise LoginError("Authelia issuer mismatch")
+            for key in ("authorization_endpoint", "token_endpoint", "userinfo_endpoint"):
+                if not str(data.get(key, "")).startswith("https://"):
+                    raise LoginError("Authelia endpoint is not HTTPS")
+            self.metadata = data
+        return self.metadata
+
+    def authorize_url(self, state, nonce, verifier):
+        return self.discover()["authorization_endpoint"] + "?" + urllib.parse.urlencode({
+            "response_type": "code",
+            "client_id": self.config.client_id,
+            "redirect_uri": self.redirect_uri,
+            "scope": "openid profile",
+            "state": state,
+            "nonce": nonce,
+            "code_challenge": b64(hashlib.sha256(verifier.encode()).digest()),
+            "code_challenge_method": "S256",
+        })
+
+    def username(self, code, nonce, verifier):
+        quote = urllib.parse.quote_plus
+        basic = f"{quote(self.config.client_id)}:{quote(self.config.client_secret)}"
+        tokens = self.fetch(
+            self.discover()["token_endpoint"],
+            urllib.parse.urlencode({
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": self.redirect_uri,
+                "code_verifier": verifier,
+            }).encode(),
+            {"Authorization": "Basic " + base64.b64encode(basic.encode()).decode()})
+        subject = self.check_id_token(tokens.get("id_token"), nonce)
+        info = self.fetch(self.discover()["userinfo_endpoint"], headers={
+            "Authorization": f"Bearer {tokens.get('access_token')}"})
+        if info.get("sub") != subject:
+            raise LoginError("Authelia returned mismatched identities")
+        return info.get("preferred_username")
+
+    def check_id_token(self, token, nonce):
+        # The token comes straight from the token endpoint over verified TLS, so
+        # OpenID Connect Core 3.1.3.7 allows skipping the signature check.
+        try:
+            claims = json.loads(unb64(token.split(".")[1]))
+            audience = claims["aud"]
+            audience = [audience] if isinstance(audience, str) else audience
+            valid = (claims["iss"] == self.config.issuer
+                     and audience == [self.config.client_id]
+                     and claims.get("azp", self.config.client_id) == self.config.client_id
+                     and claims["exp"] > time.time() - CLOCK_SKEW
+                     and hmac.compare_digest(claims["nonce"].encode(), nonce.encode())
+                     and isinstance(claims["sub"], str) and claims["sub"])
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+            raise LoginError("Invalid ID token from Authelia") from error
+        if not valid:
+            raise LoginError("Invalid ID token from Authelia")
+        return claims["sub"]
+
+
+class Helper:
+    def __init__(self, config):
+        self.config = config
+        self.authelia = Authelia(config)
+        self.tickets = Tickets(config.ticket_seconds)
+        self.key = secrets.token_bytes(32)
+
+    def sign(self, payload):
+        return b64(hmac.new(self.key, payload.encode(), hashlib.sha256).digest())
+
+    def start(self):
+        state, nonce, verifier = (secrets.token_urlsafe(32) for _ in range(3))
+        url = self.authelia.authorize_url(state, nonce, verifier)
+        payload = b64(json.dumps([state, nonce, verifier, time.time() + LOGIN_SECONDS]).encode())
+        return url, self.cookie_name(state), f"{payload}.{self.sign(payload)}"
+
+    @staticmethod
+    def cookie_name(state):
+        # One cookie per login, so that two tabs do not break each other.
+        return "__Host-cas-" + hashlib.sha256(state.encode()).hexdigest()[:16]
+
+    def finish(self, query, cookie_header):
+        state = query.get("state", "")
+        payload, _, signature = find_cookie(
+            cookie_header, self.cookie_name(state)).partition(".")
+        if not payload or not hmac.compare_digest(signature.encode(), self.sign(payload).encode()):
+            raise LoginError("Login expired or was started in another browser")
+        wanted, nonce, verifier, expires = json.loads(unb64(payload))
+        if not hmac.compare_digest(wanted.encode(), state.encode()) or expires < time.time():
+            raise LoginError("Login expired or was started in another browser")
+        if "error" in query:
+            log.warning("Authelia refused the login: %r", query["error"][:100])
+            raise LoginError("Authelia refused the login")
+        if query.get("iss", self.config.issuer) != self.config.issuer or not query.get("code"):
+            raise LoginError("Invalid reply from Authelia")
+        name = self.authelia.username(query["code"], nonce, verifier)
+        local = self.config.local_user(name) if isinstance(name, str) else None
+        if local is None:
+            log.warning("Authelia user %r is not in [users]", name)
+            raise LoginError("This account is not allowed to use Cockpit")
+        log.info("issued ticket: Authelia user %r, Linux user %r", name, local)
+        return self.tickets.issue(local)
+
+
+def make_http_server(helper, listener):
+    config = helper.config
+
+    class Handler(BaseHTTPRequestHandler):
+        timeout = 15
+
+        def do_GET(self):
+            url = urllib.parse.urlsplit(self.path)
+            if url.path == config.prefix + "/start":
+                self.handle_start()
+            elif url.path == config.prefix + "/callback":
+                self.handle_callback(dict(urllib.parse.parse_qsl(url.query)))
+            else:
+                self.send_error(404)
+
+        def handle_start(self):
+            # Cockpit adds a redirect_uri; it is ignored on purpose, because
+            # logins only ever return to the configured origin.
+            try:
+                url, name, value = helper.start()
+            except LoginError as error:
+                self.back_to_cockpit("error_description", str(error))
+                return
+            self.redirect(url, f"{name}={value}; Max-Age={LOGIN_SECONDS}")
+
+        def handle_callback(self, query):
+            cookies = "; ".join(self.headers.get_all("Cookie", []))
+            clear = f"{helper.cookie_name(query.get('state', ''))}=; Max-Age=0"
+            try:
+                result = "access_token", helper.finish(query, cookies)
+            except LoginError as error:
+                log.warning("login failed: %s", error)
+                result = "error_description", str(error)
+            self.back_to_cockpit(*result, clear)
+
+        def back_to_cockpit(self, key, value, cookie=None):
+            # In the fragment, the ticket stays out of proxy logs.
+            fragment = f"{key}={urllib.parse.quote(value, safe='')}"
+            self.redirect(f"{config.origin}/#{fragment}", cookie)
+
+        def redirect(self, url, cookie=None):
+            self.send_response(303)
+            self.send_header("Location", url)
+            if cookie:
+                self.send_header("Set-Cookie", cookie + "; Path=/; Secure; HttpOnly; SameSite=Lax")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass  # request lines contain authorization codes
+
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+
+    server = Server(("", 0), Handler, bind_and_activate=False)
+    server.socket.close()
+    server.socket = listener
+    return server
+
+
+def systemd_socket():
+    """Take the listening socket from cockpit-authelia.socket.
+
+    systemd owns it, so no other local user can claim the address, even while
+    this program is stopped.
+    """
+    if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
+        raise SystemExit("Start this through systemd: cockpit-authelia.socket passes the web socket")
+    return socket.socket(fileno=3)
+
+
+def make_redeem_server(helper):
+    class Handler(socketserver.StreamRequestHandler):
+        timeout = 5
+
+        def handle(self):
+            user, _, ticket = self.rfile.readline(1024).decode("ascii", "replace").strip().partition(" ")
+            accepted = helper.tickets.redeem(user, ticket)
+            self.wfile.write(b"ok\n" if accepted else b"no\n")
+
+    class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+        request_queue_size = 64
+
+    path = helper.config.socket
+    if os.path.exists(path):
+        os.unlink(path)
+    old = os.umask(0o177)
+    try:
+        return Server(path, Handler)
+    finally:
+        os.umask(old)
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    config = Config(sys.argv[1] if len(sys.argv) > 1 else "/etc/cockpit-authelia/config.ini")
+    listener = systemd_socket()
+    helper = Helper(config)
+    redeem = make_redeem_server(helper)
+    threading.Thread(target=redeem.serve_forever, daemon=True).start()
+    log.info("ready")
+    make_http_server(helper, listener).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

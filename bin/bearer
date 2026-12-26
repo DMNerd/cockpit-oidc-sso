@@ -1,0 +1,147 @@
+#!/usr/bin/python3 -I
+"""Cockpit [bearer] command: hand an SSO ticket to Cockpit's own session program.
+
+Runs unprivileged, as cockpit-ws. It rewrites one message, turning
+"Bearer <ticket>" into "Basic <user>:<ticket>", then only copies bytes.
+Whether the ticket is genuine is decided later, by PAM.
+"""
+import base64
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+
+SESSION_SOCKET = "/run/cockpit/session"
+# Older Cockpit has a setuid program instead of the socket.
+SESSION_PROGRAMS = ("/usr/lib/cockpit/cockpit-session", "/usr/libexec/cockpit-session")
+TICKET = re.compile(r"cas1\.([A-Za-z0-9_-]{1,64})\.[A-Za-z0-9_-]{43}")
+LINUX_USER = re.compile(r"[a-z_][a-z0-9_.-]{0,31}")
+MAX_FRAME = 64 * 1024
+
+
+def read_exact(fd, size):
+    data = b""
+    while len(data) < size:
+        chunk = os.read(fd, size - len(data))
+        if not chunk:
+            raise EOFError("connection closed during login")
+        data += chunk
+    return data
+
+
+def read_frame(fd):
+    """Read one "<length>\\n<payload>" frame without reading past its end."""
+    digits = b""
+    while True:
+        char = read_exact(fd, 1)
+        if char == b"\n":
+            break
+        digits += char
+        if not char.isdigit() or len(digits) > 6:
+            raise ValueError("bad frame length")
+    size = int(digits)
+    if size > MAX_FRAME:
+        raise ValueError("frame too large")
+    return read_exact(fd, size)
+
+
+def write_all(fd, data):
+    while data:
+        data = data[os.write(fd, data):]
+
+
+def write_frame(fd, payload):
+    write_all(fd, b"%d\n" % len(payload) + payload)
+
+
+def to_basic(authorization):
+    scheme, _, ticket = authorization.partition(" ")
+    match = TICKET.fullmatch(ticket.strip())
+    if scheme.lower() != "bearer" or not match:
+        raise ValueError("not an SSO ticket")
+    encoded = match.group(1)
+    user = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("ascii")
+    if not LINUX_USER.fullmatch(user) or user == "root":
+        raise ValueError("user not allowed")
+    return "Basic " + base64.b64encode(f"{user}:{match.group(0)}".encode()).decode()
+
+
+def rewrite_reply(payload):
+    channel, _, body = payload.partition(b"\n")
+    message = json.loads(body)
+    if channel or message.get("command") != "authorize":
+        raise ValueError("expected an authorize reply")
+    message["response"] = to_basic(message.get("response") or "")
+    # cockpit-session looks for the literal text "key":"value", so no spaces.
+    return b"\n" + json.dumps(message, separators=(",", ":")).encode()
+
+
+def connect():
+    """Return (read fd, write fd, function that signals end of input, process)."""
+    if os.path.exists(SESSION_SOCKET):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(SESSION_SOCKET)
+        fd = sock.detach()
+
+        def finish():
+            with socket.socket(fileno=os.dup(fd)) as copy:
+                copy.shutdown(socket.SHUT_WR)
+        return fd, fd, finish, None
+    for program in SESSION_PROGRAMS:
+        if os.path.exists(program):
+            child = subprocess.Popen([program, "localhost"], bufsize=0,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            return child.stdout.fileno(), child.stdin.fileno(), child.stdin.close, child
+    raise FileNotFoundError("Cockpit's session program was not found")
+
+
+def copy_to_session(write_fd, finish):
+    try:
+        while True:
+            data = os.read(0, 65536)
+            if not data:
+                break
+            write_all(write_fd, data)
+        finish()
+    except OSError:
+        pass  # the session ended first
+
+
+def main():
+    read_fd, write_fd, finish, child = connect()
+    write_frame(1, read_frame(read_fd))
+    reply = read_frame(0)
+    try:
+        reply = rewrite_reply(reply)
+    except ValueError as error:
+        print(f"cockpit-authelia: rejected bearer login: {error}", file=sys.stderr)
+        write_frame(1, b"\n" + json.dumps({
+            "command": "init", "version": 1, "problem": "authentication-failed"}).encode())
+        return 1
+    write_frame(write_fd, reply)
+
+    threading.Thread(target=copy_to_session, args=(write_fd, finish), daemon=True).start()
+    try:
+        while True:
+            data = os.read(read_fd, 65536)
+            if not data:
+                break
+            write_all(1, data)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    return child.wait() if child else 0
+
+
+if __name__ == "__main__":
+    # os._exit: the copying thread may still be blocked reading stdin.
+    sys.stdout.flush()
+    try:
+        code = main()
+    except (OSError, EOFError, ValueError) as failure:
+        print(f"cockpit-authelia: {failure}", file=sys.stderr)
+        code = 1
+    sys.stderr.flush()
+    os._exit(code if code >= 0 else 1)

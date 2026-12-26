@@ -1,0 +1,9 @@
+# Add these four lines to /etc/pam.d/cockpit, above its first "auth" line.
+# 1. Not a ticket: skip the other three, and the usual password rules apply.
+# 2. Ticket accepted: go on to line 3, which ends the auth step with success.
+#    Ticket refused: skip to line 4, which ends it with failure, so that the
+#    password rules never count a refused ticket as a wrong password.
+auth [success=ignore default=3] pam_exec.so quiet expose_authtok /usr/local/libexec/cockpit-authelia/pam-check --is-ticket
+auth [success=ignore default=1] pam_exec.so quiet expose_authtok /usr/local/libexec/cockpit-authelia/pam-check
+auth sufficient pam_permit.so
+auth requisite pam_deny.so

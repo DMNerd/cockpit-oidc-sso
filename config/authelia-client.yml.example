@@ -1,0 +1,18 @@
+# Merge into Authelia's configuration.yml. Create the secret and its hash with:
+#   authelia crypto hash generate pbkdf2 --variant sha512 --random --random.length 72 --random.charset rfc3986
+identity_providers:
+  oidc:
+    clients:
+      - client_id: 'cockpit'
+        client_name: 'Cockpit'
+        client_secret: 'PASTE_THE_PBKDF2_DIGEST_HERE'
+        public: false
+        authorization_policy: 'two_factor'
+        require_pkce: true
+        pkce_challenge_method: 'S256'
+        redirect_uris:
+          - 'https://cockpit.example.com/authelia-sso/callback'
+        scopes: ['openid', 'profile']
+        response_types: ['code']
+        grant_types: ['authorization_code']
+        token_endpoint_auth_method: 'client_secret_basic'

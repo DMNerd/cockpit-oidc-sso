@@ -1,0 +1,15 @@
+[authelia]
+issuer = https://auth.example.com
+client_id = cockpit
+# The plain-text secret. Authelia's own configuration gets the hash of it.
+client_secret = CHANGE_ME
+# Only for a private certificate authority:
+# ca_file = /etc/ssl/certs/my-ca.pem
+
+[cockpit]
+# The address people type in the browser. No path.
+origin = https://cockpit.example.com
+
+[users]
+# Authelia username = Linux username. Anyone not listed is refused.
+alice = alice

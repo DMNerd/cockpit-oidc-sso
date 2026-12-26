@@ -1,0 +1,27 @@
+[Unit]
+Description=Authelia single sign-on helper for Cockpit
+Requires=cockpit-authelia.socket
+Wants=network-online.target
+After=network-online.target cockpit-authelia.socket
+
+[Service]
+ExecStart=/usr/local/libexec/cockpit-authelia/helper
+User=cockpit-authelia
+Group=cockpit-authelia
+RuntimeDirectory=cockpit-authelia
+RuntimeDirectoryMode=0700
+Restart=on-failure
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

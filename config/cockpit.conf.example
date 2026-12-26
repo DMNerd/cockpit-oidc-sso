@@ -1,0 +1,11 @@
+# Merge into /etc/cockpit/cockpit.conf
+[WebService]
+Origins = https://cockpit.example.com
+ProtocolHeader = X-Forwarded-Proto
+ForwardedForHeader = X-Forwarded-For
+
+[OAuth]
+URL = https://cockpit.example.com/authelia-sso/start
+
+[bearer]
+command = /usr/local/libexec/cockpit-authelia/bearer

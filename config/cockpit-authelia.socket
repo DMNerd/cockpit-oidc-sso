@@ -1,0 +1,12 @@
+[Unit]
+Description=Web socket for the Cockpit single sign-on helper
+
+[Socket]
+# Only root and the web server's group can connect. install.sh sets the group.
+ListenStream=/run/cockpit-authelia-web.sock
+SocketUser=root
+SocketGroup=@WEB_GROUP@
+SocketMode=0660
+
+[Install]
+WantedBy=sockets.target
